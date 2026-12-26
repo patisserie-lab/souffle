@@ -29,5 +29,8 @@ echo "== test_float16: vitac run"
 echo "== test_gguf.py"
 python3 "$HERE/test_gguf.py" || fail=1
 
+echo "== test_gguf_edges.py"
+python3 "$HERE/test_gguf_edges.py" || fail=1
+
 if [ "$fail" = 0 ]; then echo "all tests passed"; else echo "TESTS FAILED"; fi
 exit $fail
