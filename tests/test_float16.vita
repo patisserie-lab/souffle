@@ -95,7 +95,7 @@ fn main() {
     t = check16(t, 512, p2(0 - 15));
     // binary16 zeros, infinities, NaN
     t = check16(t, 0, 0.0);
-    t = check16(t, 32768, 0.0 - 0.0);
+    t = check16(t, 32768, -0.0);
     t = check16(t, 31744, inf);
     t = check16(t, 64512, 0.0 - inf);
     t = check16(t, 32256, nan);
@@ -121,7 +121,7 @@ fn main() {
     t = checkbf(t, 64, p2(0 - 127));
     // bfloat16 zeros, infinities, NaN
     t = checkbf(t, 0, 0.0);
-    t = checkbf(t, 32768, 0.0 - 0.0);
+    t = checkbf(t, 32768, -0.0);
     t = checkbf(t, 32640, inf);
     t = checkbf(t, 65408, 0.0 - inf);
     t = checkbf(t, 32704, nan);
