@@ -11,6 +11,7 @@ souffle-test-*/
 
 # downloaded models
 *.gguf
+!tests/fixtures/*.gguf
 /models/
 
 # Python bytecode
