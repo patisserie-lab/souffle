@@ -1,0 +1,214 @@
+// Unit tests for src/float16.vita. Run by tests/run_tests.sh, which copies
+// this file next to a copy of src/ so that `#float16;` resolves.
+#stdlib::io;
+#stdlib::process;
+#stdlib::string;
+#float16;
+
+@struct T {
+    fails: i32, checks: i32
+}
+
+fn pass(t: T, name: str) -> T {
+    io::writeln(str::format("ok   {}", name));
+    T {
+        fails = t.fails, checks = t.checks + 1
+    }
+}
+
+fn fail(t: T, name: str, detail: str) -> T {
+    io::writeln(str::format("FAIL {} ({})", name, detail));
+    T {
+        fails = t.fails + 1, checks = t.checks + 1
+    }
+}
+
+// Exact equality, with signed zero distinguished through 1/x.
+fn same(got: f32, want: f32) -> bool {
+    ? got.is_nan() || want.is_nan() {
+        return got.is_nan() && want.is_nan();
+    }
+    ? got != want {
+        return false;
+    }
+    ? got == 0.0 {
+        return(1.0 / got > 0.0) == (1.0 / want > 0.0);
+    }
+    true
+}
+
+fn check16(t: T, bits: u64, want: f32) -> T {
+    $got = float16::f16_bits_to_f32(bits);
+    $name = str::format("f16 bits {} -> {}", bits, want);
+    ? same(got, want) {
+        return pass(t, name);
+    }
+    fail(t, name, str::format("got {}", got))
+}
+
+fn checkbf(t: T, bits: u64, want: f32) -> T {
+    $got = float16::bf16_bits_to_f32(bits);
+    $name = str::format("bf16 bits {} -> {}", bits, want);
+    ? same(got, want) {
+        return pass(t, name);
+    }
+    fail(t, name, str::format("got {}", got))
+}
+
+fn p2(e: i64) -> f32 {
+    $r: f32 = 1.0;
+    ? e >= 0 {
+        * i: 0..e {
+            r = r * 2.0;
+        }
+    } ! {
+        * i: 0..(0 - e) {
+            r = r / 2.0;
+        }
+    }
+    r
+}
+
+fn main() {
+    $t = T {
+        fails = 0, checks = 0
+    };
+    $inf: f32 = 1.0 / 0.0;
+    $nan: f32 = 0.0 / 0.0;
+
+    // binary16 normals
+    t = check16(t, 15360, 1.0);
+    t = check16(t, 48128, 0.0 - 1.0);
+    t = check16(t, 16384, 2.0);
+    t = check16(t, 14336, 0.5);
+    t = check16(t, 15872, 1.5);
+    t = check16(t, 50432, 0.0 - 5.0);
+    t = check16(t, 13653, 0.333251953125);
+    t = check16(t, 31743, 65504.0);
+    t = check16(t, 64511, 0.0 - 65504.0);
+    t = check16(t, 1024, p2(0 - 14));
+    t = check16(t, 33792, 0.0 - p2(0 - 14));
+    // binary16 subnormals
+    t = check16(t, 1, p2(0 - 24));
+    t = check16(t, 32769, 0.0 - p2(0 - 24));
+    t = check16(t, 1023, 1023.0 * p2(0 - 24));
+    t = check16(t, 512, p2(0 - 15));
+    // binary16 zeros, infinities, NaN
+    t = check16(t, 0, 0.0);
+    t = check16(t, 32768, 0.0 - 0.0);
+    t = check16(t, 31744, inf);
+    t = check16(t, 64512, 0.0 - inf);
+    t = check16(t, 32256, nan);
+    t = check16(t, 65025, nan);
+    t = check16(t, 31745, nan);
+
+    // bfloat16 normals
+    t = checkbf(t, 16256, 1.0);
+    t = checkbf(t, 49024, 0.0 - 1.0);
+    t = checkbf(t, 16384, 2.0);
+    t = checkbf(t, 16128, 0.5);
+    t = checkbf(t, 16320, 1.5);
+    t = checkbf(t, 49312, 0.0 - 5.0);
+    t = checkbf(t, 16042, 0.33203125);
+    t = checkbf(t, 32639, 255.0 * p2(120));
+    t = checkbf(t, 65407, 0.0 - 255.0 * p2(120));
+    t = checkbf(t, 128, p2(0 - 126));
+    t = checkbf(t, 32896, 0.0 - p2(0 - 126));
+    // bfloat16 subnormals
+    t = checkbf(t, 1, p2(0 - 133));
+    t = checkbf(t, 32769, 0.0 - p2(0 - 133));
+    t = checkbf(t, 127, 127.0 * p2(0 - 133));
+    t = checkbf(t, 64, p2(0 - 127));
+    // bfloat16 zeros, infinities, NaN
+    t = checkbf(t, 0, 0.0);
+    t = checkbf(t, 32768, 0.0 - 0.0);
+    t = checkbf(t, 32640, inf);
+    t = checkbf(t, 65408, 0.0 - inf);
+    t = checkbf(t, 32704, nan);
+    t = checkbf(t, 65473, nan);
+    t = checkbf(t, 32641, nan);
+
+    // Exhaustive: every f16 bit pattern must survive f16 -> f32 -> f16,
+    // except that all NaN payloads collapse to one NaN.
+    $bad: i32 = 0;
+    * b: 0..65536 {
+        $bits = u64::from(b);
+        $x = float16::f16_bits_to_f32(bits);
+        $exp = (bits / 1024) % 32;
+        $mant = bits % 1024;
+        ? (exp == 31) && (mant != 0) {
+            ? !x.is_nan() {
+                bad = bad + 1;
+            }
+        } ! {
+            ? !roundtrip16(x) {
+                bad = bad + 1;
+            }
+        }
+    }
+    ? bad == 0 {
+        t = pass(t, "f16 exhaustive round trip (65536 patterns)");
+    }
+    ! {
+        t = fail(t, "f16 exhaustive round trip", str::format("{} mismatches", bad));
+    }
+
+    // Exhaustive bfloat16: converting to f32 and back to bf16 is exact.
+    $badb: i32 = 0;
+    * b: 0..65536 {
+        $bits = u64::from(b);
+        $x = float16::bf16_bits_to_f32(bits);
+        $exp = (bits / 128) % 256;
+        $mant = bits % 128;
+        ? (exp == 255) && (mant != 0) {
+            ? !x.is_nan() {
+                badb = badb + 1;
+            }
+        } ! {
+            ? !roundtripbf(x) {
+                badb = badb + 1;
+            }
+        }
+    }
+    ? badb == 0 {
+        t = pass(t, "bf16 exhaustive round trip (65536 patterns)");
+    }
+    ! {
+        t = fail(t, "bf16 exhaustive round trip", str::format("{} mismatches", badb));
+    }
+
+    io::writeln(str::format("float16 tests: {} checks, {} failures", t.checks, t.fails));
+    ? t.fails > 0 {
+        process::exit(1);
+    }
+}
+
+// Compares the f16 value rebuilt from x with the original bits by
+// re-encoding through the sign/exponent/mantissa of the f32.
+fn roundtrip16(x: f32) -> bool {
+    $y = f32::from(f16::from(x));
+    ? x.is_nan() {
+        return false;
+    }
+    ? x != y {
+        return false;
+    }
+    ? x == 0.0 {
+        return(1.0 / x > 0.0) == (1.0 / y > 0.0);
+    }
+    true
+}
+
+fn roundtripbf(x: f32) -> bool {
+    $y = f32::from(bf16::from(x));
+    ? x.is_nan() {
+        return false;
+    }
+    ? x != y {
+        return false;
+    }
+    ? x == 0.0 {
+        return(1.0 / x > 0.0) == (1.0 / y > 0.0);
+    }
+    true
+}

@@ -1,0 +1,11 @@
+// souffle version: the single source of truth for `--version`.
+// Change it only here, before tagging a release.
+
+@fn number() -> str {
+    "0.1.0-dev"
+}
+
+// Short form of VITA_REF, the Vita commit souffle is built and tested with.
+@fn vita_ref() -> str {
+    "9a3e978"
+}

@@ -1,0 +1,810 @@
+// GGUF v2/v3 reader (header, metadata and tensor infos).
+//
+// The file is read through a `file::open` handle in 64 KiB chunks, so the
+// whole model is never loaded into memory. Tensor payloads are not read in
+// M1; only the offset where the aligned tensor data begins is computed.
+//
+// Layout (all integers little-endian):
+//   magic "GGUF" | version u32 | tensor_count u64 | kv_count u64
+//   kv_count metadata pairs: key string | value_type u32 | value
+//   tensor_count tensor infos: name string | n_dims u32 | dims u64[n_dims]
+//                              | ggml_type u32 | offset u64
+//   padding to `general.alignment` (default 32), then tensor data.
+//   string = length u64 followed by UTF-8 bytes.
+
+#stdlib::bytes;
+#stdlib::file;
+#stdlib::string;
+
+@enum Value {
+    U8(u64),
+    I8(i64),
+    U16(u64),
+    I16(i64),
+    U32(u64),
+    I32(i64),
+    F32(f32),
+    Bool(bool),
+    Str(str),
+    Arr(u64, Value[]),
+    U64(u64),
+    I64(i64),
+    F64(f64),
+}
+
+@struct Meta {
+    key: str, value: Value
+}
+
+@struct TensorInfo {
+    name: str, dims: u64[], ggml_type: u64, offset: u64
+}
+
+@struct Gguf {
+    path: str,
+    version: u64,
+    tensor_count: u64,
+    kv_count: u64,
+    metadata: Meta[],
+    tensors: TensorInfo[],
+    alignment: u64,
+    data_offset: u64,
+}
+
+// Buffered reader over an open file. `buf[pos..]` holds bytes already read
+// from the handle but not yet consumed; `consumed` counts consumed bytes.
+@struct Reader {
+    handle: file::Handle,
+    buf: bytes::Buffer,
+    pos: usize,
+    consumed: u64,
+    eof: bool,
+}
+
+@struct MetaList {
+    items: Meta[], len: usize
+}
+@struct TensorList {
+    items: TensorInfo[], len: usize
+}
+@struct ValueList {
+    items: Value[], len: usize
+}
+
+fn chunk_size() -> usize {
+    65536
+}
+
+// Upper bounds that keep a corrupt header from asking for huge allocations.
+fn max_string_len() -> u64 {
+    1073741824
+}
+fn max_array_len() -> u64 {
+    1000000000
+}
+fn max_dims() -> u64 {
+    8
+}
+
+fn fail<T>(message: str) -> Result<T, str> {
+    Result::Err(message)
+}
+
+// Makes sure at least `n` unread bytes are buffered, unless the file ends.
+fn fill(r: Reader, n: usize) -> Result<bool, str> {
+    * (r.buf.len() - r.pos < n) && !r.eof {
+        ? r.pos > 0 {
+            $rest = r.buf.slice(r.pos, r.buf.len());
+            rest => {
+                Result::Ok(b) => {
+                    &r.buf = b;
+                },
+                Result::Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+            &r.pos = 0;
+        }
+        $want = chunk_size();
+        ? n > want {
+            want = n;
+        }
+        $chunk = r.handle.read(want);
+        chunk => {
+            Result::Ok(b) => {
+                ? b.len() == 0 {
+                    &r.eof = true;
+                } ! {
+                    &r.buf = r.buf.concat(b);
+                }
+            },
+            Result::Err(e) => {
+                return Result::Err(str::format("read error: {}", e));
+            },
+        };
+    }
+    Result::Ok(r.buf.len() - r.pos >= n)
+}
+
+// Reads exactly `n` bytes, or fails if the file ends first.
+fn read_exact(r: Reader, n: usize) -> Result<bytes::Buffer, str> {
+    $ok = fill(r, n);
+    ok => {
+        Result::Ok(enough) => {
+            ? !enough {
+                return fail(str::format("unexpected end of file at offset {} (need {} more bytes)",
+                r.consumed + u64::from(r.buf.len() - r.pos), n - (r.buf.len() - r.pos)));
+            }
+        },
+        Result::Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    $out = r.buf.slice(r.pos, r.pos + n);
+    &r.pos = r.pos + n;
+    &r.consumed = r.consumed + u64::from(n);
+    out
+}
+
+fn read_u8(r: Reader) -> Result<u64, str> {
+    $b = read_exact(r, 1);
+    b => {
+        Result::Ok(x) => x.read_u8(0),
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+fn read_u16(r: Reader) -> Result<u64, str> {
+    $b = read_exact(r, 2);
+    b => {
+        Result::Ok(x) => x.read_u16_le(0),
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+fn read_u32(r: Reader) -> Result<u64, str> {
+    $b = read_exact(r, 4);
+    b => {
+        Result::Ok(x) => x.read_u32_le(0),
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+fn read_u64(r: Reader) -> Result<u64, str> {
+    $b = read_exact(r, 8);
+    b => {
+        Result::Ok(x) => x.read_u64_le(0),
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+// Reinterprets an unsigned little-endian value as a signed one.
+fn signed_from_bits(u: u64, bits: u64) -> i64 {
+    $half: u64 = 1;
+    * i: 1..bits {
+        half = half * 2;
+    }
+    ? u >= half {
+        // value - 2^bits, computed without forming 2^64 for 64-bit inputs.
+        ? bits == 64 {
+            return 0 - 1 - i64::from(18446744073709551615 - u);
+        }
+        $full = half * 2;
+        return 0 - 1 - i64::from(full - 1 - u);
+    }
+    i64::from(u)
+}
+
+fn read_string(r: Reader) -> Result<str, str> {
+    $len = read_u64(r);
+    $n: u64 = 0;
+    len => {
+        Result::Ok(x) => {
+            n = x;
+        },
+        Result::Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    ? n > max_string_len() {
+        return fail(str::format("string length {} is unreasonably large", n));
+    }
+    $b = read_exact(r, usize::from(n));
+    b => {
+        Result::Ok(x) => {
+            ? x.len() == 0 {
+                return Result::Ok("");
+            }
+            x.to_utf8() => {
+                Result::Ok(s) => Result::Ok(s),
+                Result::Err(_) => Result::Ok(str::format("0x{}", x.to_hex())),
+            }
+        },
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+@fn type_name(t: u64) -> str {
+    t => {
+        0 => "uint8",
+        1 => "int8",
+        2 => "uint16",
+        3 => "int16",
+        4 => "uint32",
+        5 => "int32",
+        6 => "float32",
+        7 => "bool",
+        8 => "string",
+        9 => "array",
+        10 => "uint64",
+        11 => "int64",
+        12 => "float64",
+        _ => "unknown",
+    }
+}
+
+fn read_f32(r: Reader) -> Result<f32, str> {
+    $b = read_exact(r, 4);
+    b => {
+        Result::Ok(x) => {
+            x.read_u32_le(0) => {
+                Result::Ok(bits) => Result::Ok(f32_from_bits(bits)),
+                Result::Err(e) => Result::Err(e),
+            }
+        },
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+// Builds an f32 from its IEEE bits without a bitcast: sign, exponent and
+// mantissa are split with `/` and `%`, then scaled by powers of two.
+fn f32_from_bits(bits: u64) -> f32 {
+    $sign = bits / 2147483648 == 1;
+    $exp = (bits / 8388608) % 256;
+    $mant = bits % 8388608;
+    $value: f32 = 0.0;
+    ? exp == 255 {
+        ? mant == 0 {
+            value = 1.0 / 0.0;
+        } ! {
+            value = 0.0 / 0.0;
+        }
+    } ! {
+        ? exp == 0 {
+            value = small_to_f32(mant) * pow2(0 - 149);
+        } ! {
+            $e: i64 = 0 - 150;
+            * i: 0..exp {
+                e = e + 1;
+            }
+            value = small_to_f32(8388608 + mant) * pow2(e);
+        }
+    }
+    ? sign && !(value.is_nan()) {
+        return 0.0 - value;
+    }
+    value
+}
+
+fn pow2(e: i64) -> f32 {
+    $r: f32 = 1.0;
+    ? e >= 0 {
+        * i: 0..e {
+            r = r * 2.0;
+        }
+    } ! {
+        * i: 0..(0 - e) {
+            r = r / 2.0;
+        }
+    }
+    r
+}
+
+fn small_to_f32(n: u64) -> f32 {
+    f32::parse(str::format("{}", n)).unwrap()
+}
+
+fn read_f64(r: Reader) -> Result<f64, str> {
+    $b = read_exact(r, 8);
+    b => {
+        Result::Ok(x) => {
+            x.read_u64_le(0) => {
+                Result::Ok(bits) => Result::Ok(f64_from_bits(bits)),
+                Result::Err(e) => Result::Err(e),
+            }
+        },
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+fn pow2_64(e: i64) -> f64 {
+    $r: f64 = 1.0;
+    ? e >= 0 {
+        * i: 0..e {
+            r = r * 2.0;
+        }
+    } ! {
+        * i: 0..(0 - e) {
+            r = r / 2.0;
+        }
+    }
+    r
+}
+
+fn f64_from_bits(bits: u64) -> f64 {
+    $sign = bits / 9223372036854775808 == 1;
+    $exp = (bits / 4503599627370496) % 2048;
+    $mant = bits % 4503599627370496;
+    $value: f64 = 0.0;
+    ? exp == 2047 {
+        ? mant == 0 {
+            value = 1.0 / 0.0;
+        } ! {
+            value = 0.0 / 0.0;
+        }
+    } ! {
+        ? exp == 0 {
+            value = f64::parse(str::format("{}", mant)).unwrap() * pow2_64(0 - 1074);
+        } ! {
+            $e: i64 = 0 - 1075;
+            * i: 0..exp {
+                e = e + 1;
+            }
+            value = f64::parse(str::format("{}", 4503599627370496 + mant)).unwrap() * pow2_64(e);
+        }
+    }
+    ? sign && !(value.is_nan()) {
+        return 0.0 - value;
+    }
+    value
+}
+
+// Reads one metadata value of the given GGUF value type.
+fn read_value(r: Reader, t: u64, depth: usize) -> Result<Value, str> {
+    ? t == 0 {
+        $v = read_u8(r);
+        return map_u(v, 0);
+    }
+    ? t == 1 {
+        $v = read_u8(r);
+        return map_i(v, 8, 1);
+    }
+    ? t == 2 {
+        $v = read_u16(r);
+        return map_u(v, 2);
+    }
+    ? t == 3 {
+        $v = read_u16(r);
+        return map_i(v, 16, 3);
+    }
+    ? t == 4 {
+        $v = read_u32(r);
+        return map_u(v, 4);
+    }
+    ? t == 5 {
+        $v = read_u32(r);
+        return map_i(v, 32, 5);
+    }
+    ? t == 6 {
+        $v = read_f32(r);
+        v => {
+            Result::Ok(x) => {
+                return Result::Ok(Value::F32(x));
+            },
+            Result::Err(e) => {
+                return Result::Err(e);
+            },
+        };
+    }
+    ? t == 7 {
+        $v = read_u8(r);
+        v => {
+            Result::Ok(x) => {
+                ? x > 1 {
+                    return fail(str::format("invalid bool value {}", x));
+                }
+                return Result::Ok(Value::Bool(x == 1));
+            },
+            Result::Err(e) => {
+                return Result::Err(e);
+            },
+        };
+    }
+    ? t == 8 {
+        $v = read_string(r);
+        v => {
+            Result::Ok(x) => {
+                return Result::Ok(Value::Str(x));
+            },
+            Result::Err(e) => {
+                return Result::Err(e);
+            },
+        };
+    }
+    ? t == 9 {
+        ? depth > 0 {
+            return fail("nested arrays are not allowed in GGUF");
+        }
+        $et = read_u32(r);
+        $elem: u64 = 0;
+        et => {
+            Result::Ok(x) => {
+                elem = x;
+            },
+            Result::Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        ? elem > 12 || elem == 9 {
+            return fail(str::format("invalid array element type {}", elem));
+        }
+        $len = read_u64(r);
+        $n: u64 = 0;
+        len => {
+            Result::Ok(x) => {
+                n = x;
+            },
+            Result::Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        ? n > max_array_len() {
+            return fail(str::format("array length {} is unreasonably large", n));
+        }
+        $list = ValueList {
+            items = [Value::Bool(false); 0], len = 0
+        };
+        * i: 0..n {
+            $item = read_value(r, elem, depth + 1);
+            item => {
+                Result::Ok(x) => {
+                    list = push_value(list, x);
+                },
+                Result::Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+        }
+        $items = list.items[0..list.len];
+        return Result::Ok(Value::Arr(elem, items));
+    }
+    ? t == 10 {
+        $v = read_u64(r);
+        return map_u(v, 10);
+    }
+    ? t == 11 {
+        $v = read_u64(r);
+        return map_i(v, 64, 11);
+    }
+    ? t == 12 {
+        $v = read_f64(r);
+        v => {
+            Result::Ok(x) => {
+                return Result::Ok(Value::F64(x));
+            },
+            Result::Err(e) => {
+                return Result::Err(e);
+            },
+        };
+    }
+    fail(str::format("unknown metadata value type {}", t))
+}
+
+fn map_u(v: Result<u64, str>, t: u64) -> Result<Value, str> {
+    v => {
+        Result::Ok(x) => {
+            t => {
+                0 => Result::Ok(Value::U8(x)),
+                2 => Result::Ok(Value::U16(x)),
+                4 => Result::Ok(Value::U32(x)),
+                _ => Result::Ok(Value::U64(x)),
+            }
+        },
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+fn map_i(v: Result<u64, str>, bits: u64, t: u64) -> Result<Value, str> {
+    v => {
+        Result::Ok(x) => {
+            $s = signed_from_bits(x, bits);
+            t => {
+                1 => Result::Ok(Value::I8(s)),
+                3 => Result::Ok(Value::I16(s)),
+                5 => Result::Ok(Value::I32(s)),
+                _ => Result::Ok(Value::I64(s)),
+            }
+        },
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+// Geometric growth keeps appending amortized constant time; growing by one
+// element per push is quadratic (about 55 s for 32k pushes at -O2).
+fn push_value(list: ValueList, v: Value) -> ValueList {
+    $items = list.items;
+    ? list.len == items.len() {
+        $cap = items.len() * 2;
+        ? cap == 0 {
+            cap = 8;
+        }
+        $out: Value[] = [Value::Bool(false); cap];
+        * j: 0..list.len {
+            out[j] = items[j];
+        }
+        items = out;
+    }
+    &items[list.len] = v;
+    ValueList {
+        items = items, len = list.len + 1
+    }
+}
+
+fn push_meta(list: MetaList, v: Meta) -> MetaList {
+    $items = list.items;
+    ? list.len == items.len() {
+        $cap = items.len() * 2;
+        ? cap == 0 {
+            cap = 8;
+        }
+        $out: Meta[] = [Meta {
+            key = "", value = Value::Bool(false)
+        }; cap];
+        * j: 0..list.len {
+            out[j] = items[j];
+        }
+        items = out;
+    }
+    &items[list.len] = v;
+    MetaList {
+        items = items, len = list.len + 1
+    }
+}
+
+fn push_tensor(list: TensorList, v: TensorInfo) -> TensorList {
+    $items = list.items;
+    ? list.len == items.len() {
+        $cap = items.len() * 2;
+        ? cap == 0 {
+            cap = 8;
+        }
+        $out: TensorInfo[] = [TensorInfo {
+            name = "", dims = [0u64; 0], ggml_type = 0, offset = 0
+        }; cap];
+        * j: 0..list.len {
+            out[j] = items[j];
+        }
+        items = out;
+    }
+    &items[list.len] = v;
+    TensorList {
+        items = items, len = list.len + 1
+    }
+}
+
+// Returns the unsigned integer stored in a scalar value, if it is one.
+fn as_unsigned(v: Value) -> Result<u64, str> {
+    v => {
+        Value::U8(x) => Result::Ok(x),
+        Value::U16(x) => Result::Ok(x),
+        Value::U32(x) => Result::Ok(x),
+        Value::U64(x) => Result::Ok(x),
+        _ => Result::Err("not an unsigned integer"),
+    }
+}
+
+fn align_up(x: u64, alignment: u64) -> u64 {
+    $rem = x % alignment;
+    ? rem == 0 {
+        return x;
+    }
+    x + (alignment - rem)
+}
+
+@fn ggml_type_name(t: u64) -> str {
+    t => {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        3 => "Q4_1",
+        6 => "Q5_0",
+        7 => "Q5_1",
+        8 => "Q8_0",
+        9 => "Q8_1",
+        10 => "Q2_K",
+        11 => "Q3_K",
+        12 => "Q4_K",
+        13 => "Q5_K",
+        14 => "Q6_K",
+        15 => "Q8_K",
+        16 => "IQ2_XXS",
+        17 => "IQ2_XS",
+        18 => "IQ3_XXS",
+        19 => "IQ1_S",
+        20 => "IQ4_NL",
+        21 => "IQ3_S",
+        22 => "IQ2_S",
+        23 => "IQ4_XS",
+        24 => "I8",
+        25 => "I16",
+        26 => "I32",
+        27 => "I64",
+        28 => "F64",
+        29 => "IQ1_M",
+        30 => "BF16",
+        34 => "TQ1_0",
+        35 => "TQ2_0",
+        39 => "MXFP4",
+        _ => "unknown",
+    }
+}
+
+// Parses the header, metadata and tensor infos of a GGUF v2 or v3 file.
+@fn read(path: str) -> Result<Gguf, str> {
+    ? !file::exists(path) {
+        return fail(str::format("cannot open '{}': no such file", path));
+    }
+    ? file::is_dir(path) {
+        return fail(str::format("cannot open '{}': is a directory", path));
+    }
+    $opened = file::open(path, "read");
+    $handle = opened => {
+        Result::Ok(h) => h,
+        Result::Err(e) => {
+            return fail(str::format("cannot open '{}': {}", path, e));
+        },
+    };
+    $r = Reader {
+        handle = handle, buf = bytes::Buffer::empty(), pos = 0, consumed = 0, eof = false
+    };
+    $result = parse(r, path);
+    handle.close();
+    result
+}
+
+fn parse(r: Reader, path: str) -> Result<Gguf, str> {
+    $magic = read_exact(r, 4);
+    magic => {
+        Result::Ok(b) => {
+            ? b.to_hex() != "47475546" {
+                return fail(str::format("'{}' is not a GGUF file (bad magic 0x{})", path, b.to_hex()));
+            }
+        },
+        Result::Err(e) => {
+            return fail(str::format("'{}' is not a GGUF file: {}", path, e));
+        },
+    };
+    $version = read_u32(r) => {
+        Result::Ok(x) => x,
+        Result::Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    ? version != 2 && version != 3 {
+        return fail(str::format("unsupported GGUF version {} (only versions 2 and 3 are supported)", version));
+    }
+    $tensor_count = read_u64(r) => {
+        Result::Ok(x) => x,
+        Result::Err(e) => {
+            return Result::Err(e);
+        },
+    };
+    $kv_count = read_u64(r) => {
+        Result::Ok(x) => x,
+        Result::Err(e) => {
+            return Result::Err(e);
+        },
+    };
+
+    $metas = MetaList {
+        items = [Meta {
+            key = "", value = Value::Bool(false)
+        }; 0], len = 0
+    };
+    * i: 0..kv_count {
+        $key = read_string(r);
+        $k = key => {
+            Result::Ok(s) => s,
+            Result::Err(e) => {
+                return Result::Err(str::format("metadata #{}: {}", i, e));
+            },
+        };
+        $t = read_u32(r);
+        $vt = t => {
+            Result::Ok(x) => x,
+            Result::Err(e) => {
+                return Result::Err(str::format("metadata '{}' ({})", k, e));
+            },
+        };
+        $v = read_value(r, vt, 0);
+        v => {
+            Result::Ok(x) => {
+                metas = push_meta(metas, Meta {
+                    key = k, value = x
+                });
+            },
+            Result::Err(e) => {
+                return Result::Err(str::format("metadata '{}': {}", k, e));
+            },
+        };
+    }
+
+    $tensors = TensorList {
+        items = [TensorInfo {
+            name = "", dims = [0u64; 0], ggml_type = 0, offset = 0
+        }; 0],
+        len = 0,
+    };
+    * i: 0..tensor_count {
+        $name = read_string(r);
+        $nm = name => {
+            Result::Ok(s) => s,
+            Result::Err(e) => {
+                return Result::Err(str::format("tensor #{}: {}", i, e));
+            },
+        };
+        $nd = read_u32(r) => {
+            Result::Ok(x) => x,
+            Result::Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        ? nd > max_dims() {
+            return fail(str::format("tensor '{}': {} dimensions is more than the supported {}", nm, nd, max_dims()));
+        }
+        $dims: u64[] = [0u64; usize::from(nd)];
+        * d: 0..nd {
+            $dv = read_u64(r) => {
+                Result::Ok(x) => x,
+                Result::Err(e) => {
+                    return Result::Err(e);
+                },
+            };
+            dims[usize::from(d)] = dv;
+        }
+        $gt = read_u32(r) => {
+            Result::Ok(x) => x,
+            Result::Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        $off = read_u64(r) => {
+            Result::Ok(x) => x,
+            Result::Err(e) => {
+                return Result::Err(e);
+            },
+        };
+        tensors = push_tensor(tensors, TensorInfo {
+            name = nm, dims = dims, ggml_type = gt, offset = off
+        });
+    }
+
+    $alignment: u64 = 32;
+    $metadata = metas.items[0..metas.len];
+    * i: 0..metas.len {
+        ? metadata[i].key == "general.alignment" {
+            as_unsigned(metadata[i].value) => {
+                Result::Ok(a) => {
+                    ? a == 0 || a % 8 != 0 {
+                        return fail(str::format("invalid general.alignment {}: must be a non-zero multiple of 8", a));
+                    }
+                    alignment = a;
+                },
+                Result::Err(_) => {
+                    return fail("general.alignment must be an unsigned integer");
+                },
+            };
+        }
+    }
+    $data_offset = align_up(r.consumed, alignment);
+    Result::Ok(Gguf {
+        path = path,
+        version = version,
+        tensor_count = tensor_count,
+        kv_count = kv_count,
+        metadata = metadata,
+        tensors = tensors.items[0..tensors.len],
+        alignment = alignment,
+        data_offset = data_offset,
+    })
+}

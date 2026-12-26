@@ -1,0 +1,175 @@
+// souffle: an LLM inference engine written in Vita.
+//
+//   souffle --version
+//   souffle --help | -h
+//   souffle inspect <file.gguf>
+//
+// Exit codes: 0 success, 1 invalid or missing file, 2 usage error.
+
+#stdlib::io;
+#stdlib::process;
+#stdlib::string;
+#version;
+#gguf;
+
+fn usage_text() -> str {
+    "usage: souffle <command> [options]\n\ncommands:\n  inspect <file.gguf>   print the GGUF header, metadata and tensor table\n\noptions:\n  -h, --help            show this help\n  --version             show version"
+}
+
+fn version_line() -> str {
+    str::format("souffle {} (vita {})", version::number(), version::vita_ref())
+}
+
+fn fail(message: str, code: i32) {
+    process::error(str::format("souffle: {}", message));
+    process::exit(code);
+}
+
+// Escapes a string for display inside double quotes.
+fn quote(s: str) -> str {
+    $out = s.replace("\\", "\\\\");
+    out = out.replace("\"", "\\\"");
+    out = out.replace("\n", "\\n");
+    out = out.replace("\t", "\\t");
+    out = out.replace("\r", "\\r");
+    str::format("\"{}\"", out)
+}
+
+fn shape(dims: u64[]) -> str {
+    $out = "[";
+    * i: 0..dims.len() {
+        ? i > 0 {
+            out = str::format("{}, ", out);
+        }
+        out = str::format("{}{}", out, dims[i]);
+    }
+    str::format("{}]", out)
+}
+
+fn elements(dims: u64[]) -> u64 {
+    $n: u64 = 1;
+    * i: 0..dims.len() {
+        n = n * dims[i];
+    }
+    ? dims.len() == 0 {
+        return 1;
+    }
+    n
+}
+
+fn show_value(v: gguf::Value) -> str {
+    v => {
+        gguf::Value::U8(x) => str::format("{}", x),
+        gguf::Value::I8(x) => str::format("{}", x),
+        gguf::Value::U16(x) => str::format("{}", x),
+        gguf::Value::I16(x) => str::format("{}", x),
+        gguf::Value::U32(x) => str::format("{}", x),
+        gguf::Value::I32(x) => str::format("{}", x),
+        gguf::Value::F32(x) => str::format("{}", x),
+        gguf::Value::Bool(x) => str::format("{}", x),
+        gguf::Value::Str(x) => quote(x),
+        gguf::Value::Arr(t, xs) => show_array(t, xs),
+        gguf::Value::U64(x) => str::format("{}", x),
+        gguf::Value::I64(x) => str::format("{}", x),
+        gguf::Value::F64(x) => str::format("{}", x),
+    }
+}
+
+// Arrays print up to 8 elements, then the total count.
+fn show_array(t: u64, xs: gguf::Value[]) -> str {
+    $out = "[";
+    $limit = xs.len();
+    ? limit > 8 {
+        limit = 8;
+    }
+    * i: 0..limit {
+        ? i > 0 {
+            out = str::format("{}, ", out);
+        }
+        out = str::format("{}{}", out, show_value(xs[i]));
+    }
+    ? xs.len() > limit {
+        out = str::format("{}, ...", out);
+    }
+    str::format("{}] ({} {})", out, xs.len(), gguf::type_name(t))
+}
+
+fn value_type(v: gguf::Value) -> str {
+    v => {
+        gguf::Value::U8(_) => "uint8",
+        gguf::Value::I8(_) => "int8",
+        gguf::Value::U16(_) => "uint16",
+        gguf::Value::I16(_) => "int16",
+        gguf::Value::U32(_) => "uint32",
+        gguf::Value::I32(_) => "int32",
+        gguf::Value::F32(_) => "float32",
+        gguf::Value::Bool(_) => "bool",
+        gguf::Value::Str(_) => "string",
+        gguf::Value::Arr(_, _) => "array",
+        gguf::Value::U64(_) => "uint64",
+        gguf::Value::I64(_) => "int64",
+        gguf::Value::F64(_) => "float64",
+    }
+}
+
+fn inspect(path: str) {
+    gguf::read(path) => {
+        Result::Ok(g) => {
+            io::writeln(str::format("file: {}", g.path));
+            io::writeln(str::format("gguf version: {}", g.version));
+            io::writeln(str::format("tensors: {}", g.tensor_count));
+            io::writeln(str::format("metadata entries: {}", g.kv_count));
+            io::writeln(str::format("alignment: {}", g.alignment));
+            io::writeln(str::format("tensor data offset: {}", g.data_offset));
+            io::writeln("");
+            io::writeln("metadata:");
+            * i: 0..g.metadata.len() {
+                $m = g.metadata[i];
+                io::writeln(str::format("  {} ({}) = {}", m.key, value_type(m.value), show_value(m.value)));
+            }
+            io::writeln("");
+            io::writeln("tensors:");
+            io::writeln("  index  type     shape                  elements     offset       name");
+            * i: 0..g.tensors.len() {
+                $t = g.tensors[i];
+                io::writeln(str::format("  {}  {}  {}  {}  {}  {}",
+                i, gguf::ggml_type_name(t.ggml_type), shape(t.dims), elements(t.dims), t.offset, t.name));
+            }
+        },
+        Result::Err(e) => {
+            fail(e, 1);
+        },
+    };
+}
+
+fn main() {
+    $n = process::argc();
+    ? n < 2 {
+        process::error(str::format("souffle: no command given\n{}", usage_text()));
+        process::exit(2);
+    }
+    $cmd = process::arg(1);
+    ? cmd == "--version" {
+        ? n != 2 {
+            fail("--version takes no arguments", 2);
+        }
+        io::writeln(version_line());
+        return;
+    }
+    ? cmd == "--help" || cmd == "-h" {
+        io::writeln(usage_text());
+        io::writeln("");
+        io::writeln(version_line());
+        return;
+    }
+    ? cmd == "inspect" {
+        ? n != 3 {
+            process::error(str::format("souffle: inspect needs exactly one file\n{}", usage_text()));
+            process::exit(2);
+        }
+        inspect(process::arg(2));
+        return;
+    }
+    process::error(str::format("souffle: unknown command '{}'\n{}", cmd, usage_text()));
+    process::exit(2);
+}

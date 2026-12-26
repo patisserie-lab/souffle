@@ -1,0 +1,21 @@
+# build outputs
+/souffle
+/bin/
+*.o
+*.s
+*.ll
+
+# temporary test directories
+/tmp-test/
+souffle-test-*/
+
+# downloaded models
+*.gguf
+/models/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# binaries built inside src/
+/src/souffle

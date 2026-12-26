@@ -1,0 +1,84 @@
+// Conversions from 16-bit float bit patterns to f32.
+//
+// Vita 9a3e978 has no bitcast, no shift operators and no integer-to-float
+// conversion (VITA_NOTES VN-002), so these functions split the sign,
+// exponent and mantissa with `/` and `%`, turn the mantissa into a float
+// through decimal text, and scale by a power of two built from repeated
+// doubling or halving. Every step is exact in f32: bf16 shares the f32
+// exponent range, and the smallest bf16 subnormal (2^-133) is still an
+// f32 subnormal (down to 2^-149).
+
+// 2^e for -149 <= e <= 127.
+fn pow2(e: i64) -> f32 {
+    $r: f32 = 1.0;
+    ? e >= 0 {
+        * i: 0..e {
+            r = r * 2.0;
+        }
+    } ! {
+        * i: 0..(0 - e) {
+            r = r / 2.0;
+        }
+    }
+    r
+}
+
+// Exact conversion of a small non-negative integer (below 2^24) to f32.
+fn small_to_f32(n: u64) -> f32 {
+    f32::parse(str::format("{}", n)).unwrap()
+}
+
+fn signed(sign: bool, x: f32) -> f32 {
+    ? sign {
+        return 0.0 - x;
+    }
+    x
+}
+
+// Decodes a little-endian IEEE binary16 bit pattern (bits < 65536).
+@fn f16_bits_to_f32(bits: u64) -> f32 {
+    $b = bits % 65536;
+    $sign = b / 32768 == 1;
+    $exp = (b / 1024) % 32;
+    $mant = b % 1024;
+    ? exp == 31 {
+        ? mant == 0 {
+            return signed(sign, 1.0 / 0.0);
+        }
+        return 0.0 / 0.0;
+    }
+    ? exp == 0 {
+        // Zero or subnormal: mant * 2^-24.
+        return signed(sign, small_to_f32(mant) * pow2(0 - 24));
+    }
+    // Normal: (1024 + mant) * 2^(exp - 25).
+    $e: i64 = 0 - 25;
+    * i: 0..exp {
+        e = e + 1;
+    }
+    signed(sign, small_to_f32(1024 + mant) * pow2(e))
+}
+
+// Decodes a bfloat16 bit pattern (bits < 65536): the top 16 bits of an f32.
+@fn bf16_bits_to_f32(bits: u64) -> f32 {
+    $b = bits % 65536;
+    $sign = b / 32768 == 1;
+    $exp = (b / 128) % 256;
+    $mant = b % 128;
+    ? exp == 255 {
+        ? mant == 0 {
+            return signed(sign, 1.0 / 0.0);
+        }
+        return 0.0 / 0.0;
+    }
+    ? exp == 0 {
+        // Zero or subnormal: mant * 2^-133.
+        return signed(sign, small_to_f32(mant) * pow2(0 - 133));
+    }
+    // Normal: (128 + mant) * 2^(exp - 134).
+    $e: i64 = 0 - 134;
+    * i: 0..exp {
+        e = e + 1;
+    }
+    signed(sign, small_to_f32(128 + mant) * pow2(e))
+}
