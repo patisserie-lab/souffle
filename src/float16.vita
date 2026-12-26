@@ -30,7 +30,7 @@ fn small_to_f32(n: u64) -> f32 {
 
 fn signed(sign: bool, x: f32) -> f32 {
     ? sign {
-        return 0.0 - x;
+        return -x;
     }
     x
 }

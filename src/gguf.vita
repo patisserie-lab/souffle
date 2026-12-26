@@ -281,7 +281,7 @@ fn f32_from_bits(bits: u64) -> f32 {
         }
     }
     ? sign && !(value.is_nan()) {
-        return 0.0 - value;
+        return -value;
     }
     value
 }
@@ -354,7 +354,7 @@ fn f64_from_bits(bits: u64) -> f64 {
         }
     }
     ? sign && !(value.is_nan()) {
-        return 0.0 - value;
+        return -value;
     }
     value
 }
